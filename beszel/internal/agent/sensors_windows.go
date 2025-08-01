@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/sensors"
 )
@@ -29,8 +31,12 @@ type lhmProcess struct {
 	scanner *bufio.Scanner
 
 	// Process management
-	mu        sync.Mutex
-	isRunning bool
+	mu               sync.Mutex
+	isRunning        bool
+	stoppedNoSensors bool // true if process was stopped due to no sensors
+
+	// Sensor tracking
+	consecutiveNoSensors int
 
 	// Paths for cleanup
 	execPath string
@@ -45,9 +51,10 @@ var (
 	processOnce sync.Once
 )
 
+var errNoSensors = errors.New("no sensors found (try running as admin)")
+
 func newlhmProcess() (*lhmProcess, error) {
-	tempDir := os.TempDir()
-	destDir := filepath.Join(tempDir, "beszel_beszel_lhm")
+	destDir := filepath.Join(os.TempDir(), "beszel")
 	execPath := filepath.Join(destDir, "beszel_lhm.exe")
 
 	if err := os.MkdirAll(destDir, 0755); err != nil {
@@ -76,8 +83,8 @@ func newlhmProcess() (*lhmProcess, error) {
 
 // startProcess initializes and starts the external process
 func (lhm *lhmProcess) startProcess() error {
-	// Clean up any existing process
-	lhm.cleanup()
+	// Clean up any existing process (but preserve files)
+	lhm.cleanupProcess()
 
 	cmd := exec.Command(lhm.execPath)
 	stdin, err := cmd.StdinPipe()
@@ -105,29 +112,14 @@ func (lhm *lhmProcess) startProcess() error {
 	lhm.isRunning = true
 	lhm.mu.Unlock()
 
+	// Give process a moment to initialize
+	time.Sleep(100 * time.Millisecond)
+
 	return nil
 }
 
-// isProcessRunning checks if the external process is still running
-func (lhm *lhmProcess) isProcessRunning() bool {
-	lhm.mu.Lock()
-	defer lhm.mu.Unlock()
-
-	if !lhm.isRunning || lhm.cmd == nil || lhm.cmd.Process == nil {
-		return false
-	}
-
-	// Check if process is still alive by sending a null signal
-	if err := lhm.cmd.Process.Signal(os.Signal(nil)); err != nil {
-		lhm.isRunning = false
-		return false
-	}
-
-	return true
-}
-
-// cleanup terminates the process and closes resources
-func (lhm *lhmProcess) cleanup() {
+// cleanupProcess terminates the process and closes resources but preserves files
+func (lhm *lhmProcess) cleanupProcess() {
 	lhm.mu.Lock()
 	defer lhm.mu.Unlock()
 
@@ -151,31 +143,35 @@ func (lhm *lhmProcess) cleanup() {
 	lhm.cmd = nil
 	lhm.scanner = nil
 	lhm.isRunning = false
+	lhm.stoppedNoSensors = false
 
-	// Clean up temp directory
-	if lhm.tempDir != "" {
-		os.RemoveAll(lhm.tempDir)
-		lhm.tempDir = ""
-	}
-}
-
-// Stop gracefully stops the background process and cleans up resources
-func (lhm *lhmProcess) Stop() {
-	lhm.cleanup()
+	// Reset sensor tracking when process is cleaned up
+	lhm.consecutiveNoSensors = 0
 }
 
 func (lhm *lhmProcess) getTemps() (temps []sensors.TemperatureStat, err error) {
 	lhm.mu.Lock()
-	defer lhm.mu.Unlock()
 
+	// If process was stopped due to no sensors, don't restart
+	if lhm.stoppedNoSensors {
+		lhm.mu.Unlock()
+		return temps, errNoSensors
+	}
+
+	// If process is not running, try to restart it once
 	if !lhm.isRunning || lhm.stdin == nil || lhm.scanner == nil {
-		return temps, fmt.Errorf("process not running")
+		lhm.mu.Unlock() // Unlock before calling startProcess (which locks)
+		err := lhm.startProcess()
+		if err != nil {
+			return temps, err
+		}
+		lhm.mu.Lock() // Re-lock for the rest of the function
 	}
 
 	_, err = fmt.Fprintln(lhm.stdin, "getTemps")
-	// Mark as not running on communication error
 	if err != nil {
 		lhm.isRunning = false
+		lhm.mu.Unlock()
 		return temps, fmt.Errorf("failed to send command: %w", err)
 	}
 
@@ -189,7 +185,7 @@ func (lhm *lhmProcess) getTemps() (temps []sensors.TemperatureStat, err error) {
 
 		parts := strings.Split(line, "|")
 		if len(parts) != 2 {
-			slog.Warn("Invalid sensor format", "line", line)
+			slog.Debug("Invalid sensor format", "line", line)
 			continue
 		}
 
@@ -198,7 +194,12 @@ func (lhm *lhmProcess) getTemps() (temps []sensors.TemperatureStat, err error) {
 
 		value, err := strconv.ParseFloat(valueStr, 64)
 		if err != nil {
-			slog.Warn("Failed to parse temperature", "val", valueStr, "err", err)
+			slog.Debug("Failed to parse temperature", "err", err, "line", line)
+			continue
+		}
+
+		if name == "" || value <= 0 || value > 150 {
+			slog.Debug("Invalid sensor", "name", name, "val", value, "line", line)
 			continue
 		}
 
@@ -210,9 +211,25 @@ func (lhm *lhmProcess) getTemps() (temps []sensors.TemperatureStat, err error) {
 
 	if err := lhm.scanner.Err(); err != nil {
 		lhm.isRunning = false
-		return temps, fmt.Errorf("scanner error: %w", err)
+		lhm.mu.Unlock()
+		return temps, err
 	}
 
+	// If no sensors are found, stop the process after a few consecutive attempts
+	if len(temps) == 0 {
+		lhm.consecutiveNoSensors++
+		if lhm.consecutiveNoSensors >= 3 {
+			lhm.stoppedNoSensors = true
+			slog.Warn(errNoSensors.Error())
+			lhm.mu.Unlock()
+			lhm.cleanup()
+			return temps, errNoSensors
+		}
+	} else {
+		lhm.consecutiveNoSensors = 0
+	}
+
+	lhm.mu.Unlock()
 	return temps, nil
 }
 
@@ -221,11 +238,11 @@ func (lhm *lhmProcess) getTemps() (temps []sensors.TemperatureStat, err error) {
 func getSensorTemps(ctx context.Context) (temps []sensors.TemperatureStat, err error) {
 	defer func() {
 		if err != nil {
-			slog.Warn("Error reading sensor temps", "err", err)
+			slog.Debug("Error reading sensors", "err", err)
 		}
 	}()
 
-	// Initialize process
+	// Initialize process once
 	processOnce.Do(func() {
 		beszelLhm, err = newlhmProcess()
 	})
@@ -238,18 +255,34 @@ func getSensorTemps(ctx context.Context) (temps []sensors.TemperatureStat, err e
 		return temps, fmt.Errorf("lhm not available")
 	}
 
-	if !beszelLhm.isProcessRunning() {
-		return temps, fmt.Errorf("lhm is not running")
-	}
-
 	return beszelLhm.getTemps()
 }
 
 // CleanupLhm stops the background lhm process
-func CleanupLhm() {
-	if beszelLhm != nil {
-		beszelLhm.Stop()
+// func CleanupLhm() {
+// 	if beszelLhm != nil {
+// 		beszelLhm.Stop()
+// 	}
+// }
+
+// Stop gracefully stops the background process and cleans up resources
+// func (lhm *lhmProcess) Stop() {
+// 	lhm.cleanup()
+// }
+
+// cleanup terminates the process and closes resources
+func (lhm *lhmProcess) cleanup() {
+	// First clean up the process
+	lhm.cleanupProcess()
+
+	// Then clean up temp directory
+	lhm.mu.Lock()
+	defer lhm.mu.Unlock()
+	if lhm.tempDir != "" {
+		os.RemoveAll(lhm.tempDir)
+		lhm.tempDir = ""
 	}
+	slog.Info("LHM process cleaned up")
 }
 
 // copyEmbeddedDir copies the embedded directory to the destination path
