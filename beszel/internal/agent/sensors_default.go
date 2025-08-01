@@ -6,4 +6,4 @@ import (
 	"github.com/shirou/gopsutil/v4/sensors"
 )
 
-var getTempFn = sensors.TemperaturesWithContext
+var getSensorTemps = sensors.TemperaturesWithContext

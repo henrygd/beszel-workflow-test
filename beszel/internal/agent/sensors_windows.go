@@ -45,8 +45,6 @@ var (
 	processOnce sync.Once
 )
 
-var getTempFn = getTempsWindows
-
 func newlhmProcess() (*lhmProcess, error) {
 	tempDir := os.TempDir()
 	destDir := filepath.Join(tempDir, "beszel_beszel_lhm")
@@ -218,7 +216,15 @@ func (lhm *lhmProcess) getTemps() (temps []sensors.TemperatureStat, err error) {
 	return temps, nil
 }
 
-func getTempsWindows(ctx context.Context) (temps []sensors.TemperatureStat, err error) {
+// getSensorTemps attempts to pull sensor temperatures from the embedded LHM process.
+// NB: LibreHardwareMonitorLib requires admin privileges to access all available sensors.
+func getSensorTemps(ctx context.Context) (temps []sensors.TemperatureStat, err error) {
+	defer func() {
+		if err != nil {
+			slog.Warn("Error reading sensor temps", "err", err)
+		}
+	}()
+
 	// Initialize process
 	processOnce.Do(func() {
 		beszelLhm, err = newlhmProcess()
@@ -232,17 +238,15 @@ func getTempsWindows(ctx context.Context) (temps []sensors.TemperatureStat, err 
 		return temps, fmt.Errorf("lhm not available")
 	}
 
-	// Check if process is still running
 	if !beszelLhm.isProcessRunning() {
 		return temps, fmt.Errorf("lhm is not running")
 	}
 
-	// Get temperatures
 	return beszelLhm.getTemps()
 }
 
-// CleanupTemperatureProcess stops the background temperature monitoring process
-func CleanupTemperatureProcess() {
+// CleanupLhm stops the background lhm process
+func CleanupLhm() {
 	if beszelLhm != nil {
 		beszelLhm.Stop()
 	}
